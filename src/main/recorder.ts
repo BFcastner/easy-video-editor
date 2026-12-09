@@ -215,29 +215,34 @@ async function doProbe(): Promise<RecProbe> {
   const displays = screen.getAllDisplays()
   const map = await mapOutputs(displays)
   const recDisplays = listDisplays(map)
-  const backend: Backend = map.size ? 'ddagrab' : 'gdigrab'
+  // Prefer Desktop Duplication (GPU); fall back to the older GDI capture if it doesn't work here.
+  const backends: Backend[] = map.size ? ['ddagrab', 'gdigrab'] : ['gdigrab']
   const firstOut = recDisplays.find((d) => d.outputIdx !== null)
-  for (const enc of ENCODER_ORDER) {
-    const opts: CaptureOptions = {
-      backend,
-      area: { outputIdx: firstOut?.outputIdx ?? 0, x: 0, y: 0, w: 640, h: 360 },
-      fps: 30,
-      quality: 'medium',
-      encoder: enc,
-      drawMouse: false
+  for (const backend of backends) {
+    for (const enc of ENCODER_ORDER) {
+      if (backend === 'gdigrab' && (enc === 'amf' || enc === 'qsv')) continue // need GPU frames
+      const opts: CaptureOptions = {
+        backend,
+        area: { outputIdx: firstOut?.outputIdx ?? 0, x: 0, y: 0, w: 640, h: 360 },
+        fps: 30,
+        quality: 'medium',
+        encoder: enc,
+        drawMouse: false
+      }
+      if (backend === 'gdigrab') {
+        const r = screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds)
+        opts.area.x = r.x
+        opts.area.y = r.y
+      }
+      const r = await ffmpegTry(probeArgs(opts), 12000)
+      if (r.ok) {
+        const displays = backend === 'ddagrab' ? recDisplays : listDisplays(new Map())
+        return { ...base, ok: true, backend, encoder: enc, encoderLabel: ENCODER_LABEL[enc], gpu: enc !== 'x264', displays }
+      }
+      console.log(`[recorder] ${backend} + ${enc} unavailable: ${r.stderr.trim().split('\n').slice(-2).join(' | ')}`)
     }
-    if (backend === 'gdigrab') {
-      const p = screen.getPrimaryDisplay()
-      const r = screen.dipToScreenRect(null, p.bounds)
-      opts.area.x = r.x
-      opts.area.y = r.y
-    }
-    const r = await ffmpegTry(probeArgs(opts), 12000)
-    if (r.ok) {
-      return { ...base, ok: true, backend, encoder: enc, encoderLabel: ENCODER_LABEL[enc], gpu: enc !== 'x264', displays: recDisplays }
-    }
-    console.log(`[recorder] encoder ${enc} unavailable: ${r.stderr.trim().split('\n').slice(-2).join(' | ')}`)
   }
+  const backend: Backend = 'gdigrab'
   return {
     ...base, ok: false, backend, encoder: 'x264', encoderLabel: '', gpu: false, displays: recDisplays,
     error: "Couldn't start screen capture on this computer."
