@@ -43,6 +43,18 @@ jobs:
             Built from commit ${{ github.sha }}.
           files: dist/*.exe
           make_latest: true
+      - name: Publish a test build (work-in-progress branches)
+        if: startsWith(github.ref, 'refs/heads/claude/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build-${{ github.ref_name == 'claude/project-thread-y33unh' && 'recorder' || github.run_id }}
+          target_commitish: ${{ github.sha }}
+          name: Test build (${{ github.ref_name }})
+          body: |
+            Test build from a work-in-progress branch, not the main release. Built from commit ${{ github.sha }}.
+          files: dist/*.exe
+          prerelease: true
+          make_latest: false
 
   mac:
     runs-on: macos-latest
