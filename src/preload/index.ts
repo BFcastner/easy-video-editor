@@ -1,0 +1,37 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+
+const api = {
+  initialProject: (): Promise<string | null> => ipcRenderer.invoke('app:initialProject'),
+  confirmClose: (): Promise<void> => ipcRenderer.invoke('app:confirmClose'),
+  onCloseRequested: (cb: () => void) => ipcRenderer.on('app:closeRequested', () => cb()),
+  onOpenPath: (cb: (p: string) => void) => ipcRenderer.on('project:openPath', (_e, p) => cb(p)),
+  importDialog: (): Promise<string[]> => ipcRenderer.invoke('dialog:importMedia'),
+  analyze: (path: string) => ipcRenderer.invoke('media:analyze', path),
+  onMediaProgress: (cb: (d: { path: string; pct: number }) => void) => ipcRenderer.on('media:progress', (_e, d) => cb(d)),
+  waveform: (path: string): Promise<ArrayBuffer> => ipcRenderer.invoke('media:waveform', path),
+  reverse: (path: string, start: number, end: number, kind: 'video' | 'audio'): Promise<string> =>
+    ipcRenderer.invoke('media:reverse', path, start, end, kind),
+  cleanAudio: (path: string, denoise: boolean, enhance: boolean): Promise<string> =>
+    ipcRenderer.invoke('audio:clean', path, denoise, enhance),
+  saveProject: (json: string, path: string | null, saveAs: boolean): Promise<string | null> =>
+    ipcRenderer.invoke('project:save', json, path, saveAs),
+  openProject: (path?: string): Promise<{ path: string; json: string } | null> => ipcRenderer.invoke('project:open', path),
+  autosave: (json: string): Promise<void> => ipcRenderer.invoke('project:autosave', json),
+  readAutosave: (): Promise<string | null> => ipcRenderer.invoke('project:readAutosave'),
+  exists: (path: string): Promise<boolean> => ipcRenderer.invoke('fs:exists', path),
+  locateFile: (name: string): Promise<string | null> => ipcRenderer.invoke('dialog:locateFile', name),
+  chooseExportFile: (name: string): Promise<string | null> => ipcRenderer.invoke('export:chooseFile', name),
+  writeImage: (name: string, data: ArrayBuffer): Promise<string> => ipcRenderer.invoke('export:writeImage', name, data),
+  startExport: (req: unknown): Promise<{ ok: boolean; error?: string; canceled?: boolean }> => ipcRenderer.invoke('export:start', req),
+  cancelExport: (): Promise<void> => ipcRenderer.invoke('export:cancel'),
+  onExportProgress: (cb: (pct: number) => void) => {
+    ipcRenderer.removeAllListeners('export:progress')
+    ipcRenderer.on('export:progress', (_e, p) => cb(p))
+  },
+  showItem: (path: string): Promise<void> => ipcRenderer.invoke('shell:showItem', path),
+  pathForFile: (f: File): string => webUtils.getPathForFile(f),
+  platform: process.platform
+}
+
+contextBridge.exposeInMainWorld('api', api)
+export type Api = typeof api

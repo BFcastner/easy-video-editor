@@ -1,0 +1,44 @@
+appId: com.easyvideoeditor.app
+productName: Easy Video Editor
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+asarUnpack:
+  - node_modules/ffmpeg-static/**
+  - node_modules/ffprobe-static/**
+fileAssociations:
+  - ext: evproj
+    name: Easy Video Editor Project
+    role: Editor
+win:
+  files:
+    - '!node_modules/ffprobe-static/bin/darwin/**'
+    - '!node_modules/ffprobe-static/bin/linux/**'
+    - '!node_modules/ffprobe-static/bin/win32/ia32/**'
+  target:
+    - target: nsis
+      arch: [x64]
+  artifactName: Easy-Video-Editor-Setup-${version}.exe
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Easy Video Editor
+mac:
+  files:
+    - '!node_modules/ffprobe-static/bin/win32/**'
+    - '!node_modules/ffprobe-static/bin/linux/**'
+  target:
+    - target: dmg
+      arch: [arm64]
+  category: public.app-category.video
+  artifactName: Easy-Video-Editor-${version}-${arch}.dmg
+linux:
+  files:
+    - '!node_modules/ffprobe-static/bin/win32/**'
+    - '!node_modules/ffprobe-static/bin/darwin/**'
+  target: [dir]
