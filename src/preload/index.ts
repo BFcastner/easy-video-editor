@@ -30,6 +30,26 @@ const api = {
   },
   showItem: (path: string): Promise<void> => ipcRenderer.invoke('shell:showItem', path),
   pathForFile: (f: File): string => webUtils.getPathForFile(f),
+  rec: {
+    probe: (force?: boolean) => ipcRenderer.invoke('rec:probe', force),
+    selectArea: () => ipcRenderer.invoke('rec:selectArea'),
+    begin: (settings: unknown) => ipcRenderer.invoke('rec:begin', settings),
+    startVideo: () => ipcRenderer.invoke('rec:startVideo'),
+    stopVideo: () => ipcRenderer.invoke('rec:stopVideo'),
+    audioChunk: (seg: number, kind: 'mic' | 'desk', data: ArrayBuffer): Promise<string> => ipcRenderer.invoke('rec:audioChunk', seg, kind, data),
+    barState: (state: unknown) => ipcRenderer.invoke('rec:barState', state),
+    end: () => ipcRenderer.invoke('rec:end'),
+    finish: (segs: unknown) => ipcRenderer.invoke('rec:finish', segs),
+    openFolder: () => ipcRenderer.invoke('rec:openFolder'),
+    onHotkey: (cb: (what: 'toggle' | 'pause' | 'stop') => void) => {
+      ipcRenderer.removeAllListeners('rec:hotkey')
+      ipcRenderer.on('rec:hotkey', (_e, w) => cb(w))
+    },
+    onVideoStopped: (cb: (d: { error: string; path: string; segment: number }) => void) => {
+      ipcRenderer.removeAllListeners('rec:videoStopped')
+      ipcRenderer.on('rec:videoStopped', (_e, d) => cb(d))
+    }
+  },
   platform: process.platform
 }
 

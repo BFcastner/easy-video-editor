@@ -22,7 +22,9 @@ export const SHORTCUTS: [string, string][] = [
   ['M', 'Add or remove a marker'],
   ['N', 'Snapping on / off'],
   ['+ / −', 'Zoom the timeline in / out'],
-  ['1 / 2 / 3', 'Video / Audio / Effects workspace'],
+  ['1 / 2 / 3 / 4', 'Video / Audio / Effects / Record workspace'],
+  ['F12 (or F9)', 'Start / stop screen recording, from any app'],
+  ['Shift+F12 (or Shift+F9)', 'Pause / resume screen recording'],
   ['Ctrl+I', 'Import media'],
   ['Ctrl+S / Ctrl+Shift+S', 'Save / save as'],
   ['Ctrl+O / Ctrl+N', 'Open / new project'],
@@ -135,6 +137,9 @@ export function useShortcuts(): void {
             break
           case '3':
             st.setWorkspace('effects')
+            break
+          case '4':
+            st.setWorkspace('record')
             break
           case 'Escape':
             st.setSelection([])

@@ -5,6 +5,7 @@ import { Readable } from 'stream'
 import type { ChildProcess } from 'child_process'
 import { probe, needsProxy, makeProxy, thumbStrip, waveform, cleanAudio, cacheDir, reverseSegment } from './media'
 import { buildExportPlan } from './exportPlan'
+import { setupRecorder } from './recorder'
 import { spawnFfmpeg } from './ffmpeg'
 import type { ExportRequest } from '../shared/types'
 
@@ -256,6 +257,7 @@ app.whenReady().then(() => {
   ipcMain.handle('shell:showItem', (_e, path: string) => shell.showItemInFolder(path))
 
   createWindow()
+  setupRecorder(win!)
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

@@ -1,7 +1,7 @@
 {
   "name": "easy-video-editor",
   "productName": "Easy Video Editor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A simple offline video editor for YouTube commentary videos",
   "author": "Paul",
   "license": "UNLICENSED",
@@ -11,7 +11,7 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --experimental-strip-types tests/export-plan.test.ts",
+    "test": "node --experimental-strip-types tests/export-plan.test.ts && node --experimental-strip-types tests/record-plan.test.ts",
     "dist:win": "electron-vite build && electron-builder --win --publish never",
     "dist:linux": "electron-vite build && electron-builder --linux dir --publish never"
   },
