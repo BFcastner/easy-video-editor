@@ -8,6 +8,8 @@ import { Timeline } from './components/Timeline'
 import { Inspector } from './components/Inspector'
 import { EffectsBrowser } from './components/EffectsBrowser'
 import { ExportDialog } from './components/ExportDialog'
+import { RecordPanel } from './components/RecordPanel'
+import { initRecorder } from './recorder'
 import { useShortcuts } from './shortcuts'
 import { clearAutosave, openProject, restoreAutosave, saveProject, startAutosave } from './projectIO'
 
@@ -24,6 +26,7 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     engine.start()
     startAutosave()
+    initRecorder()
     void (async () => {
       const initial = await window.api.initialProject()
       if (initial) await openProject(initial)
@@ -72,13 +75,22 @@ export function App(): React.JSX.Element {
   return (
     <div className="app" style={{ ['--tl-h' as string]: `${tlHeight}px` }}>
       <TopBar />
-      <div className="workspace">
-        <div className="panel left">{workspace === 'effects' ? <EffectsBrowser /> : <MediaBin />}</div>
-        <Viewer />
-        <div className="panel right">
-          <Inspector />
+      {workspace === 'record' ? (
+        <div className="workspace record">
+          <div className="panel left">
+            <MediaBin />
+          </div>
+          <RecordPanel />
         </div>
-      </div>
+      ) : (
+        <div className="workspace">
+          <div className="panel left">{workspace === 'effects' ? <EffectsBrowser /> : <MediaBin />}</div>
+          <Viewer />
+          <div className="panel right">
+            <Inspector />
+          </div>
+        </div>
+      )}
       <div className="resizer" onMouseDown={startResize} />
       <Timeline />
       {exportOpen && <ExportDialog />}

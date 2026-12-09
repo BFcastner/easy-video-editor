@@ -2,7 +2,7 @@ name: Build installers
 
 on:
   push:
-    branches: [main, first-version]
+    branches: [main, first-version, 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Screen capture check (information only)
+        run: node --experimental-strip-types tests/windows-capture-check.ts
+        continue-on-error: true
       - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
@@ -29,6 +32,7 @@ jobs:
           path: dist/*.exe
           if-no-files-found: error
       - name: Publish to the Releases page
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/first-version'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-windows

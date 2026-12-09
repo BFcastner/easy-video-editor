@@ -1,0 +1,64 @@
+/* Recording widgets. These windows are hidden from screen capture, so only you see them. */
+:root {
+  --outline: #d4ea9c; /* soft greenish light yellow */
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  color: #eef0e6;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; }
+
+/* Area outline */
+.outline {
+  position: fixed; inset: 1px; border: 3px solid var(--outline); border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(30, 40, 10, 0.35), 0 0 9px rgba(212, 234, 156, 0.45), inset 0 0 0 1px rgba(30, 40, 10, 0.25);
+}
+.outline.full { inset: 0; border-radius: 0; }
+
+/* REC panel */
+.bar {
+  position: fixed; inset: 2px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 14px;
+  background: rgba(22, 23, 27, 0.9); border: 1px solid rgba(212, 234, 156, 0.35); border-radius: 22px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); -webkit-app-region: drag;
+}
+.bar .dot { width: 11px; height: 11px; border-radius: 50%; background: #ff4b4b; box-shadow: 0 0 6px #ff4b4b; animation: pulse 1.4s ease-in-out infinite; }
+.bar.paused .dot { background: #f5b324; box-shadow: none; animation: none; }
+.bar.starting .dot { background: #9a9ba5; box-shadow: none; animation: none; }
+.bar .lbl { font-weight: 700; letter-spacing: 0.8px; font-size: 12px; color: #ff8080; min-width: 56px; }
+.bar.paused .lbl { color: #f5b324; }
+.bar.starting .lbl { color: #9a9ba5; }
+.bar .time { font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 600; flex: 1; }
+.bar button {
+  -webkit-app-region: no-drag; font: inherit; color: #eef0e6; background: rgba(255, 255, 255, 0.08); border: none;
+  width: 30px; height: 30px; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 12px;
+}
+.bar button:hover { background: rgba(255, 255, 255, 0.18); }
+.bar button.stop { color: #ff6b6b; }
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+/* Area picker */
+.picker { position: fixed; inset: 0; cursor: crosshair; }
+.shade { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.38); }
+.sel { position: fixed; border: 2px solid var(--outline); box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.38); cursor: move; }
+.sel .h { position: absolute; width: 12px; height: 12px; background: var(--outline); border: 1px solid #2b3315; border-radius: 2px; }
+.sel .h.nw { left: -7px; top: -7px; cursor: nwse-resize; }
+.sel .h.ne { right: -7px; top: -7px; cursor: nesw-resize; }
+.sel .h.sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.sel .h.se { right: -7px; bottom: -7px; cursor: nwse-resize; }
+.sel .h.n { left: calc(50% - 6px); top: -7px; cursor: ns-resize; }
+.sel .h.s { left: calc(50% - 6px); bottom: -7px; cursor: ns-resize; }
+.sel .h.w { top: calc(50% - 6px); left: -7px; cursor: ew-resize; }
+.sel .h.e { top: calc(50% - 6px); right: -7px; cursor: ew-resize; }
+.tip {
+  position: fixed; top: 18px; left: 50%; transform: translateX(-50%); background: rgba(22, 23, 27, 0.92);
+  border: 1px solid rgba(212, 234, 156, 0.35); border-radius: 10px; padding: 8px 14px; display: flex; gap: 10px; align-items: center;
+  cursor: default; white-space: nowrap;
+}
+.tools { position: fixed; display: flex; gap: 6px; align-items: center; cursor: default; }
+.tools .size { background: rgba(22, 23, 27, 0.92); border-radius: 6px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
+.picker button {
+  font: inherit; color: #eef0e6; background: rgba(40, 42, 48, 0.95); border: 1px solid #3a3b44; border-radius: 6px; padding: 5px 10px; cursor: pointer;
+}
+.picker button:hover { background: #3a3b45; }
+.picker button.primary { background: var(--outline); color: #1d2210; border-color: var(--outline); font-weight: 600; }
+.kbd { border: 1px solid #555; border-radius: 4px; padding: 0 5px; font-size: 11px; color: #ccc; }
