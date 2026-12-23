@@ -41,11 +41,21 @@ const api = {
     end: () => ipcRenderer.invoke('rec:end'),
     finish: (segs: unknown) => ipcRenderer.invoke('rec:finish', segs),
     openFolder: () => ipcRenderer.invoke('rec:openFolder'),
+    benchmark: (req: { displayId: number; fps: number; quality: string }) => ipcRenderer.invoke('rec:benchmark', req),
+    lastBench: () => ipcRenderer.invoke('rec:lastBench'),
+    onStats: (cb: (s: unknown) => void) => {
+      ipcRenderer.removeAllListeners('rec:stats')
+      ipcRenderer.on('rec:stats', (_e, s) => cb(s))
+    },
+    onNotice: (cb: (msg: string) => void) => {
+      ipcRenderer.removeAllListeners('rec:notice')
+      ipcRenderer.on('rec:notice', (_e, m) => cb(m))
+    },
     onHotkey: (cb: (what: 'toggle' | 'pause' | 'stop') => void) => {
       ipcRenderer.removeAllListeners('rec:hotkey')
       ipcRenderer.on('rec:hotkey', (_e, w) => cb(w))
     },
-    onVideoStopped: (cb: (d: { error: string; path: string; segment: number }) => void) => {
+    onVideoStopped: (cb: (d: { error: string; path: string; segment: number; final?: boolean }) => void) => {
       ipcRenderer.removeAllListeners('rec:videoStopped')
       ipcRenderer.on('rec:videoStopped', (_e, d) => cb(d))
     }

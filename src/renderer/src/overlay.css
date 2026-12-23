@@ -62,3 +62,50 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: transparent;
 .picker button:hover { background: #3a3b45; }
 .picker button.primary { background: var(--outline); color: #1d2210; border-color: var(--outline); font-weight: 600; }
 .kbd { border: 1px solid #555; border-radius: 4px; padding: 0 5px; font-size: 11px; color: #ccc; }
+
+/* Health light and draw button on the REC panel */
+.bar .health { width: 8px; height: 8px; border-radius: 50%; background: #7fd36b; flex: none; }
+.bar .health.busy { background: #f5b324; box-shadow: 0 0 6px #f5b324; }
+.bar .health.disk { background: #ff4b4b; box-shadow: 0 0 6px #ff4b4b; animation: pulse 1s ease-in-out infinite; }
+.bar button.drawbtn { font-size: 15px; }
+/* Mini panel used in game mode when there is only one screen: just the light and the timer, clicks pass through */
+.bar.mini { padding: 0 10px; gap: 6px; border-radius: 17px; background: rgba(22, 23, 27, 0.72); }
+.bar.mini button { display: none !important; }
+.bar.mini .lbl { min-width: 0; font-size: 11px; }
+.bar.mini .time { font-size: 13px; }
+
+/* Keep-alive pixel and speed test */
+.keepalive { position: fixed; left: 0; top: 0; width: 100%; height: 100%; }
+body:has(.bench) { background: #000; }
+.bench { position: fixed; inset: 0; width: 100%; height: 100%; }
+.benchmsg {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; font-size: 20px; font-weight: 600;
+  background: rgba(10, 10, 14, 0.82); padding: 18px 28px; border-radius: 14px; line-height: 1.5;
+}
+.benchmsg small { font-size: 13px; font-weight: 400; opacity: 0.8; }
+
+/* Drawing layer (this one IS recorded, so it has no widgets of its own) */
+.drawcanvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+body.drawing .drawcanvas { cursor: crosshair; }
+body.drawing[data-tool='eraser'] .drawcanvas { cursor: none; }
+.eraser-ring { position: fixed; display: none; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px #000; pointer-events: none; }
+
+/* Drawing toolbar (hidden from the recording) */
+.drawbar {
+  position: fixed; inset: 3px; display: flex; align-items: center; gap: 4px; padding: 0 8px;
+  background: rgba(22, 23, 27, 0.94); border: 1px solid rgba(212, 234, 156, 0.4); border-radius: 12px;
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.45);
+}
+.drawbar .grip { -webkit-app-region: drag; cursor: grab; color: #777; padding: 0 4px; letter-spacing: -3px; font-size: 14px; }
+.drawbar button {
+  font: inherit; color: #eef0e6; background: transparent; border: 1px solid transparent; border-radius: 8px; cursor: pointer;
+  height: 34px; min-width: 34px; display: flex; align-items: center; justify-content: center; font-size: 16px; padding: 0 6px;
+}
+.drawbar button:hover { background: rgba(255, 255, 255, 0.1); }
+.drawbar button.on { background: rgba(212, 234, 156, 0.2); border-color: var(--outline); }
+.drawbar button.text { font-size: 12px; }
+.drawbar button.done { background: var(--outline); color: #1d2210; font-weight: 700; margin-left: 4px; }
+.drawbar button.swatch { min-width: 22px; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #444; padding: 0; }
+.drawbar button.swatch.on { border-color: #fff; box-shadow: 0 0 0 2px var(--outline); }
+.drawbar button.size i { display: block; border-radius: 50%; background: #eef0e6; }
+.drawbar .sep { width: 1px; height: 24px; background: #3a3b44; margin: 0 3px; }

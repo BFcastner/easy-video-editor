@@ -1,450 +1,214 @@
-// Screen recorder (main process): finds screens and the best video encoder, runs FFmpeg to
-// capture video, shows the on-screen REC sign / timer / area outline (hidden from the capture
-// itself), and joins everything into the final MP4.
+// Screen recorder (main process): runs FFmpeg to capture video, keeps an eye on smoothness and
+// free disk space, handles the hotkeys and on-screen widgets, and joins everything into the
+// final MP4. Choosing the capture method / encoder lives in recorderProbe.ts.
 import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, screen, session, shell, type Display } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
-import { appendFile, mkdir, rm, writeFile } from 'fs/promises'
+import { appendFile, mkdir, rm, stat, statfs, writeFile } from 'fs/promises'
 import { existsSync } from 'fs'
-import { release } from 'os'
+import { constants as osConstants, setPriority } from 'os'
 import { join } from 'path'
 import { ffmpegPath, ffprobePath, run } from './ffmpeg'
 import {
-  ENCODER_LABEL,
-  ENCODER_ORDER,
   StartEstimator,
+  benchArgs,
   buildFinishPlan,
   concatListText,
+  encodeParts,
+  even,
+  parseProgress,
   physicalArea,
-  probeArgs,
   recordArgs,
-  type Backend,
   type CaptureOptions,
-  type EncoderId,
   type RecQuality,
   type RecordedSegment
 } from './recordPlan'
-import { cacheDir } from './media'
-
-export interface RecDisplay {
-  id: number
-  label: string
-  bounds: { x: number; y: number; width: number; height: number } // screen-independent pixels
-  scaleFactor: number
-  physW: number
-  physH: number
-  outputIdx: number | null // Desktop Duplication output, when known
-  primary: boolean
-}
-
-export interface RecProbe {
-  ok: boolean
-  error?: string
-  backend: Backend
-  encoder: EncoderId
-  encoderLabel: string
-  gpu: boolean
-  displays: RecDisplay[]
-  hotkeys: { toggle: string; pause: string }
-  overlayHidden: boolean // false on Windows versions that can't hide our widgets from capture
-  platform: string
-}
+import { binaryFor, currentProbe, forgetProbe, hmonitorFor, physBounds, physSize, probe, readCache, setProbeHotkeys, writeCache, type RecProbe } from './recorderProbe'
+import {
+  closeDraw,
+  closeRecordingOverlays,
+  drawIsActive,
+  openBenchWindow,
+  selectArea,
+  sendBar,
+  sendBarStats,
+  setDrawing,
+  setupOverlayIpc,
+  showRecordingOverlays
+} from './recorderOverlays'
+import { foregroundWindow, raiseGpuPriority, windowInfo, type WinInfo } from './win32'
 
 export interface RecSettings {
+  target: 'screen' | 'area' | 'game'
   displayId: number
   area: { x: number; y: number; w: number; h: number } | null // relative to the display, screen-independent pixels
   fps: 30 | 60
   quality: RecQuality
   drawMouse: boolean
   hideEditor: boolean
+  gameIndicator: boolean
 }
-
-let mainWin: BrowserWindow | null = null
-let probeResult: RecProbe | null = null
-let probing: Promise<RecProbe> | null = null
-let hotkeys = { toggle: '', pause: '' }
-
-let sessionDir = ''
-let settings: RecSettings | null = null
-let proc: ChildProcess | null = null
-let segIndex = 0
-let stopping = false
-let barWin: BrowserWindow | null = null
-let outlineWin: BrowserWindow | null = null
-let selectWins: BrowserWindow[] = []
-let selectResolve: ((r: { displayId: number; rect: { x: number; y: number; w: number; h: number } } | null) => void) | null = null
-const writeQueues = new Map<string, Promise<void>>()
 
 const isWin = process.platform === 'win32'
+const GB = 1024 ** 3
 
-function windowsBuild(): number {
-  const parts = release().split('.')
-  return Number(parts[2] || 0)
+let mainWin: BrowserWindow | null = null
+let hotkeys = { toggle: '', pause: '', draw: '' }
+
+// current recording session
+let sessionDir = ''
+let settings: RecSettings | null = null
+let game: WinInfo | null = null
+let recordDisplay: Display | null = null
+let proc: ChildProcess | null = null
+let procStats = { frame: 0, outUs: 0, size: 0, startWall: 0 }
+let recordedBytes = 0 // finished segments
+let segIndex = 0
+let stopping = false
+let statsTimer: NodeJS.Timeout | null = null
+let pendingForeground = { hwnd: 0, at: 0 }
+const writeQueues = new Map<string, Promise<void>>()
+
+export function recordingsDir(): string {
+  return join(app.getPath('videos'), 'Easy Video Editor Recordings')
 }
 
-// ---------------------------------------------------------------- probing
-
-async function ffmpegTry(args: string[], timeoutMs = 9000): Promise<{ ok: boolean; stdout: Buffer; stderr: string }> {
-  return new Promise((resolve) => {
-    const p = spawn(ffmpegPath, args, { windowsHide: true })
-    const out: Buffer[] = []
-    let err = ''
-    const timer = setTimeout(() => p.kill(), timeoutMs)
-    p.stdout.on('data', (d: Buffer) => out.push(d))
-    p.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-6000)))
-    p.on('error', () => {
-      clearTimeout(timer)
-      resolve({ ok: false, stdout: Buffer.alloc(0), stderr: err })
-    })
-    p.on('close', (code) => {
-      clearTimeout(timer)
-      resolve({ ok: code === 0, stdout: Buffer.concat(out), stderr: err })
-    })
-  })
-}
-
-const THUMB_W = 64
-const THUMB_H = 36
-
-function physSize(d: Display): { w: number; h: number } {
-  return { w: Math.round(d.size.width * d.scaleFactor), h: Math.round(d.size.height * d.scaleFactor) }
-}
-
-/** Grey 64x36 thumbnail of a Desktop Duplication output, plus its size. */
-async function ddaOutput(idx: number): Promise<{ w: number; h: number; thumb: Buffer } | null> {
-  const r = await ffmpegTry([
-    '-hide_banner', '-v', 'verbose',
-    '-f', 'lavfi', '-i', `ddagrab=output_idx=${idx}:framerate=10:draw_mouse=0`,
-    '-vf', `hwdownload,format=bgra,scale=${THUMB_W}:${THUMB_H},format=gray`,
-    '-frames:v', '1', '-f', 'rawvideo', '-'
-  ])
-  const m = /Opened dxgi output \d+ with dimensions (\d+)x(\d+)/.exec(r.stderr)
-  if (!m) return null
-  return { w: Number(m[1]), h: Number(m[2]), thumb: r.stdout }
-}
-
-/** Match Electron's displays to Desktop Duplication outputs: by size, then by picture when sizes repeat. */
-async function mapOutputs(displays: Display[]): Promise<Map<number, number>> {
-  const outputs: { idx: number; w: number; h: number; thumb: Buffer }[] = []
-  for (let i = 0; i < 8; i++) {
-    const o = await ddaOutput(i)
-    if (!o) break
-    outputs.push({ idx: i, ...o })
+async function freeBytes(dir: string): Promise<number> {
+  try {
+    await mkdir(dir, { recursive: true })
+    const s = await statfs(dir)
+    return Number(s.bavail) * Number(s.bsize)
+  } catch {
+    return Infinity
   }
-  const map = new Map<number, number>()
-  if (!outputs.length) return map
-  let thumbs: Map<number, Buffer> | null = null
-  const used = new Set<number>()
-  for (const d of displays) {
-    const { w, h } = physSize(d)
-    const cands = outputs.filter((o) => !used.has(o.idx) && Math.abs(o.w - w) <= 2 && Math.abs(o.h - h) <= 2)
-    if (!cands.length) continue
-    let pick = cands[0]
-    const sameSize = outputs.filter((o) => Math.abs(o.w - w) <= 2 && Math.abs(o.h - h) <= 2)
-    if (sameSize.length > 1) {
-      if (!thumbs) {
-        thumbs = new Map()
-        try {
-          const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: THUMB_W * 4, height: THUMB_H * 4 } })
-          for (const s of srcs) {
-            const bmp = s.thumbnail.resize({ width: THUMB_W, height: THUMB_H }).toBitmap()
-            const g = Buffer.alloc(THUMB_W * THUMB_H)
-            for (let i = 0; i < g.length; i++) g[i] = Math.round(0.114 * bmp[i * 4] + 0.587 * bmp[i * 4 + 1] + 0.299 * bmp[i * 4 + 2])
-            thumbs.set(Number(s.display_id), g)
-          }
-        } catch {
-          /* fall back to order */
-        }
-      }
-      const mine = thumbs.get(d.id)
-      if (mine) {
-        let best = Infinity
-        for (const c of cands) {
-          if (c.thumb.length !== mine.length) continue
-          let diff = 0
-          for (let i = 0; i < mine.length; i++) diff += Math.abs(mine[i] - c.thumb[i])
-          if (diff < best) {
-            best = diff
-            pick = c
-          }
-        }
-      }
-    }
-    used.add(pick.idx)
-    map.set(d.id, pick.idx)
-  }
-  return map
-}
-
-function listDisplays(map: Map<number, number>): RecDisplay[] {
-  const primary = screen.getPrimaryDisplay().id
-  const all = [...screen.getAllDisplays()].sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y)
-  return all.map((d, i) => {
-    const { w, h } = physSize(d)
-    return {
-      id: d.id,
-      label: all.length > 1 ? `Screen ${i + 1}${d.id === primary ? ' (main)' : ''}` : 'Whole screen',
-      bounds: d.bounds,
-      scaleFactor: d.scaleFactor,
-      physW: w,
-      physH: h,
-      outputIdx: map.has(d.id) ? map.get(d.id)! : null,
-      primary: d.id === primary
-    }
-  })
-}
-
-async function doProbe(): Promise<RecProbe> {
-  const base = {
-    hotkeys,
-    platform: process.platform,
-    overlayHidden: isWin ? windowsBuild() >= 19041 : process.platform !== 'darwin'
-  }
-  if (process.platform === 'darwin') {
-    return {
-      ...base, ok: false, backend: 'test', encoder: 'x264', encoderLabel: '', gpu: false, displays: listDisplays(new Map()),
-      error: 'Screen recording is coming to the Mac version later. For now it works on Windows.'
-    }
-  }
-  if (process.platform === 'linux') {
-    const disp = process.env.DISPLAY
-    const backend: Backend = disp && !process.env.EVE_REC_TEST ? 'x11grab' : 'test'
-    return { ...base, ok: true, backend, encoder: 'x264', encoderLabel: ENCODER_LABEL.x264, gpu: false, displays: listDisplays(new Map()) }
-  }
-
-  // Windows
-  const displays = screen.getAllDisplays()
-  const map = await mapOutputs(displays)
-  const recDisplays = listDisplays(map)
-  // Prefer Desktop Duplication (GPU); fall back to the older GDI capture if it doesn't work here.
-  const backends: Backend[] = map.size ? ['ddagrab', 'gdigrab'] : ['gdigrab']
-  const firstOut = recDisplays.find((d) => d.outputIdx !== null)
-  for (const backend of backends) {
-    for (const enc of ENCODER_ORDER) {
-      if (backend === 'gdigrab' && (enc === 'amf' || enc === 'qsv')) continue // need GPU frames
-      const opts: CaptureOptions = {
-        backend,
-        area: { outputIdx: firstOut?.outputIdx ?? 0, x: 0, y: 0, w: 640, h: 360 },
-        fps: 30,
-        quality: 'medium',
-        encoder: enc,
-        drawMouse: false
-      }
-      if (backend === 'gdigrab') {
-        const r = screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds)
-        opts.area.x = r.x
-        opts.area.y = r.y
-      }
-      const r = await ffmpegTry(probeArgs(opts), 12000)
-      if (r.ok) {
-        const displays = backend === 'ddagrab' ? recDisplays : listDisplays(new Map())
-        return { ...base, ok: true, backend, encoder: enc, encoderLabel: ENCODER_LABEL[enc], gpu: enc !== 'x264', displays }
-      }
-      console.log(`[recorder] ${backend} + ${enc} unavailable: ${r.stderr.trim().split('\n').slice(-2).join(' | ')}`)
-    }
-  }
-  const backend: Backend = 'gdigrab'
-  return {
-    ...base, ok: false, backend, encoder: 'x264', encoderLabel: '', gpu: false, displays: recDisplays,
-    error: "Couldn't start screen capture on this computer."
-  }
-}
-
-function probe(force = false): Promise<RecProbe> {
-  if (force) {
-    probeResult = null
-    probing = null
-  }
-  if (probeResult) return Promise.resolve({ ...probeResult, displays: refreshDisplays(probeResult) })
-  if (!probing) {
-    probing = doProbe()
-      .then((r) => {
-        probeResult = r
-        return r
-      })
-      .finally(() => (probing = null))
-  }
-  return probing
-}
-
-/** Screens may have been added/removed since probing: keep known output numbers, re-probe if the set changed. */
-function refreshDisplays(p: RecProbe): RecDisplay[] {
-  const map = new Map<number, number>()
-  for (const d of p.displays) if (d.outputIdx !== null) map.set(d.id, d.outputIdx)
-  const now = listDisplays(map)
-  const same = now.length === p.displays.length && now.every((d) => p.displays.some((o) => o.id === d.id && o.physW === d.physW && o.physH === d.physH))
-  if (!same) {
-    probeResult = null
-    void probe()
-  }
-  return now
-}
-
-// ---------------------------------------------------------------- overlay windows
-
-function overlayUrl(win: BrowserWindow, mode: string): void {
-  const dev = process.env['ELECTRON_RENDERER_URL']
-  if (dev) void win.loadURL(`${dev}/overlay.html?mode=${mode}`)
-  else void win.loadFile(join(__dirname, '../renderer/overlay.html'), { query: { mode } })
-}
-
-function makeOverlay(bounds: Electron.Rectangle, mode: 'bar' | 'outline' | 'select'): BrowserWindow {
-  const w = new BrowserWindow({
-    ...bounds,
-    frame: false,
-    transparent: true,
-    backgroundColor: '#00000000',
-    resizable: false,
-    minimizable: false,
-    maximizable: false,
-    fullscreenable: false,
-    movable: mode === 'bar',
-    focusable: mode !== 'outline',
-    skipTaskbar: true,
-    hasShadow: false,
-    alwaysOnTop: true,
-    show: false,
-    title: mode === 'bar' ? 'Recording' : '',
-    webPreferences: {
-      preload: join(__dirname, '../preload/overlay.js'),
-      sandbox: false,
-      contextIsolation: true,
-      backgroundThrottling: false
-    }
-  })
-  // Hide our own widgets from every screen capture, including our own recording.
-  w.setContentProtection(true)
-  w.setAlwaysOnTop(true, 'screen-saver')
-  w.setVisibleOnAllWorkspaces(true)
-  if (mode === 'outline') w.setIgnoreMouseEvents(true)
-  w.setBounds(bounds)
-  overlayUrl(w, mode)
-  return w
-}
-
-function shown(w: BrowserWindow, focus = false): Promise<void> {
-  return new Promise((resolve) => {
-    const go = (): void => {
-      if (focus) w.show()
-      else w.showInactive()
-      resolve()
-    }
-    if (w.webContents.isLoading()) w.once('ready-to-show', go)
-    else go()
-  })
 }
 
 function displayById(id: number): Display {
   return screen.getAllDisplays().find((d) => d.id === id) || screen.getPrimaryDisplay()
 }
 
-/** Absolute (screen-independent) rectangle being recorded. */
-function recordRect(s: RecSettings): Electron.Rectangle {
-  const d = displayById(s.displayId)
-  if (!s.area) return { ...d.bounds }
-  return { x: d.bounds.x + s.area.x, y: d.bounds.y + s.area.y, width: s.area.w, height: s.area.h }
-}
-
-const BAR_W = 236
-const BAR_H = 44
-
-async function showOverlays(s: RecSettings): Promise<void> {
-  closeOverlays()
-  const d = displayById(s.displayId)
-  const r = recordRect(s)
-  const pad = 5
-  const outlineBounds = s.area
-    ? { x: r.x - pad, y: r.y - pad, width: r.width + pad * 2, height: r.height + pad * 2 }
-    : { ...d.bounds }
-  outlineWin = makeOverlay(outlineBounds, 'outline')
-  void outlineWin.webContents.once('did-finish-load', () => outlineWin?.webContents.send('overlay:init', { full: !s.area }))
-
-  // Put the REC panel just outside the recorded area when there's room; otherwise top-centre inside it.
-  const wa = d.workArea
-  let bx = Math.round(r.x + r.width / 2 - BAR_W / 2)
-  let by: number
-  if (s.area && r.y - pad - BAR_H - 6 >= wa.y) by = r.y - pad - BAR_H - 6
-  else if (s.area && r.y + r.height + pad + BAR_H + 6 <= wa.y + wa.height) by = r.y + r.height + pad + 6
-  else by = Math.max(wa.y + 10, r.y + 12)
-  bx = Math.max(wa.x + 4, Math.min(bx, wa.x + wa.width - BAR_W - 4))
-  barWin = makeOverlay({ x: bx, y: by, width: BAR_W, height: BAR_H }, 'bar')
-  barWin.webContents.once('did-finish-load', () => barWin?.webContents.send('overlay:hotkeys', hotkeys))
-  await Promise.all([shown(outlineWin), shown(barWin)])
-  // Capture exclusion applies from the next screen refresh: give it a moment.
-  await new Promise((res) => setTimeout(res, 350))
-}
-
-function closeOverlays(): void {
-  for (const w of [barWin, outlineWin]) if (w && !w.isDestroyed()) w.destroy()
-  barWin = null
-  outlineWin = null
-}
-
-function sendBar(state: unknown): void {
-  if (barWin && !barWin.isDestroyed()) barWin.webContents.send('overlay:state', state)
-}
-
-/** Full-screen "drag to choose an area" layer on every screen. */
-function selectArea(): Promise<{ displayId: number; rect: { x: number; y: number; w: number; h: number } } | null> {
-  closeSelectors(null)
-  return new Promise((resolve) => {
-    selectResolve = resolve
-    for (const d of screen.getAllDisplays()) {
-      const w = makeOverlay({ ...d.bounds }, 'select')
-      w.webContents.once('did-finish-load', () => w.webContents.send('overlay:init', { displayId: d.id, width: d.bounds.width, height: d.bounds.height }))
-      ;(w as BrowserWindow & { displayId?: number }).displayId = d.id
-      selectWins.push(w)
-      void shown(w, true).then(() => {
-        w.setBounds(d.bounds)
-        if (screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id === d.id) w.focus()
-      })
-    }
+/** Electron display showing a physical-pixel monitor rectangle. */
+function displayForMonitor(r: { x: number; y: number; w: number; h: number }): Display {
+  const all = screen.getAllDisplays()
+  const exact = all.find((d) => {
+    const b = physBounds(d)
+    return Math.abs(b.x - r.x) <= 2 && Math.abs(b.y - r.y) <= 2 && Math.abs(b.w - r.w) <= 2 && Math.abs(b.h - r.h) <= 2
   })
+  if (exact) return exact
+  const c = isWin ? screen.screenToDipPoint({ x: r.x + r.w / 2, y: r.y + r.h / 2 }) : { x: r.x + r.w / 2, y: r.y + r.h / 2 }
+  return screen.getDisplayNearestPoint(c)
 }
 
-function closeSelectors(result: { displayId: number; rect: { x: number; y: number; w: number; h: number } } | null): void {
-  for (const w of selectWins) if (!w.isDestroyed()) w.destroy()
-  selectWins = []
-  const r = selectResolve
-  selectResolve = null
-  r?.(result)
+function ownWindowHandles(): Set<number> {
+  const s = new Set<number>()
+  for (const w of BrowserWindow.getAllWindows()) {
+    try {
+      const b = w.getNativeWindowHandle()
+      s.add(b.length >= 8 ? Number(b.readBigUInt64LE(0)) : b.readUInt32LE(0))
+    } catch {
+      /* ignore */
+    }
+  }
+  return s
+}
+
+/** The game to record: the window that was in front when the hotkey was pressed. */
+function resolveGame(): WinInfo | null {
+  const recent = Date.now() - pendingForeground.at < 5000 ? pendingForeground.hwnd : 0
+  const hwnd = recent || foregroundWindow()
+  const info = windowInfo(hwnd)
+  if (!info || info.pid === process.pid || ownWindowHandles().has(info.hwnd) || info.minimized) return null
+  if (info.client.w < 64 || info.client.h < 64) return null
+  return info
 }
 
 // ---------------------------------------------------------------- capture
 
-function captureOptions(s: RecSettings, p: RecProbe): CaptureOptions {
+type Built = { opts: CaptureOptions; display: Display; rectDip: Electron.Rectangle | null }
+
+function captureOptions(s: RecSettings, p: RecProbe): Built {
+  const encoderFor = (backend: CaptureOptions['backend']): CaptureOptions['encoder'] => {
+    // The direct GPU paths need GPU frames; other capture methods use the copy-to-memory variants.
+    if (backend !== 'wgc' && backend !== 'ddagrab' && p.encoder === 'qsv') return 'qsv-sw'
+    if (backend !== 'wgc' && backend !== 'ddagrab' && p.encoder === 'amf') return 'amf-sw'
+    return p.encoder
+  }
+  const base = { fps: s.fps, quality: s.quality, drawMouse: s.drawMouse, x11Display: process.env.DISPLAY }
+
+  if (s.target === 'game' && game) {
+    const d = displayForMonitor(game.monitorRect)
+    if (p.backend === 'wgc') {
+      return {
+        opts: { ...base, backend: 'wgc', encoder: encoderFor('wgc'), area: { outputIdx: 0, x: 0, y: 0, w: even(game.client.w), h: even(game.client.h), hwnd: game.hwnd } },
+        display: d,
+        rectDip: null
+      }
+    }
+    // Older capture methods: record the part of the monitor the game covers.
+    const mb = game.monitorRect
+    const area = game.fullscreen
+      ? null
+      : {
+          x: Math.max(0, game.client.x - mb.x) / d.scaleFactor,
+          y: Math.max(0, game.client.y - mb.y) / d.scaleFactor,
+          w: Math.min(game.client.w, mb.w) / d.scaleFactor,
+          h: Math.min(game.client.h, mb.h) / d.scaleFactor
+        }
+    return screenOptions({ ...s, target: area ? 'area' : 'screen', displayId: d.id, area }, p, base, encoderFor)
+  }
+  return screenOptions(s, p, base, encoderFor)
+}
+
+function screenOptions(
+  s: RecSettings,
+  p: RecProbe,
+  base: Pick<CaptureOptions, 'fps' | 'quality' | 'drawMouse' | 'x11Display'>,
+  encoderFor: (b: CaptureOptions['backend']) => CaptureOptions['encoder']
+): Built {
   const d = displayById(s.displayId)
   const info = p.displays.find((x) => x.id === d.id)
   const { w: pw, h: ph } = physSize(d)
-  const rel = physicalArea(s.area || { x: 0, y: 0, w: d.size.width, h: d.size.height }, d.scaleFactor, pw, ph)
+  const areaDip = s.target === 'area' ? s.area : null
+  const rel = physicalArea(areaDip || { x: 0, y: 0, w: d.size.width, h: d.size.height }, d.scaleFactor, pw, ph)
   let backend = p.backend
-  let outputIdx = info?.outputIdx ?? 0
-  let { x, y } = rel
   if (backend === 'ddagrab' && (info?.outputIdx ?? null) === null) backend = 'gdigrab'
-  if (backend === 'gdigrab') {
-    const abs = isWin ? screen.dipToScreenRect(null, d.bounds) : d.bounds
-    x += abs.x
-    y += abs.y
-    outputIdx = 0
-  } else if (backend === 'x11grab' || backend === 'test') {
-    x += d.bounds.x
-    y += d.bounds.y
+  const area: CaptureOptions['area'] = { outputIdx: info?.outputIdx ?? 0, ...rel }
+  if (backend === 'wgc') {
+    area.monW = pw
+    area.monH = ph
+    area.hmonitor = hmonitorFor(d) || undefined
+    area.monitorIdx = Math.max(0, screen.getAllDisplays().findIndex((x) => x.id === d.id))
+  } else if (backend !== 'ddagrab') {
+    const abs = physBounds(d)
+    area.x += abs.x
+    area.y += abs.y
+    area.outputIdx = 0
   }
-  let encoder = p.encoder
-  // The direct GPU paths need Desktop Duplication frames; others use the copy-to-memory variants.
-  if (backend !== 'ddagrab' && encoder === 'qsv') encoder = 'qsv-sw'
-  if (backend !== 'ddagrab' && encoder === 'amf') encoder = 'amf-sw'
-  return { backend, area: { outputIdx, x, y, w: rel.w, h: rel.h }, fps: s.fps, quality: s.quality, encoder, drawMouse: s.drawMouse, x11Display: process.env.DISPLAY }
+  const rectDip = areaDip ? { x: d.bounds.x + areaDip.x, y: d.bounds.y + areaDip.y, width: areaDip.w, height: areaDip.h } : null
+  return { opts: { ...base, backend, encoder: encoderFor(backend), area }, display: d, rectDip }
 }
 
-function startVideo(): Promise<{ ok: boolean; startWall?: number; error?: string; width?: number; height?: number }> {
-  if (!settings || !probeResult) return Promise.resolve({ ok: false, error: 'Recorder is not ready' })
-  const opts = captureOptions(settings, probeResult)
-  const out = join(sessionDir, `seg-${String(segIndex).padStart(3, '0')}.mkv`)
+const segPath = (i: number): string => join(sessionDir, `seg-${String(i).padStart(3, '0')}.mkv`)
+
+function startVideo(): Promise<{ ok: boolean; startWall?: number; error?: string }> {
+  const p = currentProbe()
+  if (!settings || !p) return Promise.resolve({ ok: false, error: 'Recorder is not ready' })
+  const { opts } = captureOptions(settings, p)
+  const out = segPath(segIndex)
   const args = recordArgs(opts, out)
-  console.log('[recorder] ffmpeg', args.join(' '))
-  const p = spawn(ffmpegPath, args, { windowsHide: true })
-  proc = p
+  const bin = binaryFor(opts.backend)
+  console.log('[recorder]', bin.split(/[\\/]/).pop(), args.join(' '))
+  const child = spawn(bin, args, { windowsHide: true })
+  proc = child
   stopping = false
+  procStats = { frame: 0, outUs: 0, size: 0, startWall: 0 }
+  // Keep capture and encoding ahead of games: higher CPU priority and "high" GPU priority.
+  try {
+    if (child.pid) setPriority(child.pid, osConstants.priority.PRIORITY_ABOVE_NORMAL)
+  } catch {
+    /* ignore */
+  }
+  if (child.pid && isWin) raiseGpuPriority(child.pid)
+
   const est = new StartEstimator()
   let err = ''
   let resolved = false
@@ -452,45 +216,64 @@ function startVideo(): Promise<{ ok: boolean; startWall?: number; error?: string
     const timer = setTimeout(() => {
       if (resolved) return
       resolved = true
-      p.kill()
+      child.kill()
       resolve({ ok: false, error: 'Screen capture did not start in time.' })
     }, 15000)
     let buf = ''
-    p.stdout.on('data', (d: Buffer) => {
+    child.stdout.on('data', (d: Buffer) => {
       const now = Date.now()
       buf += d.toString()
       let nl: number
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim()
         buf = buf.slice(nl + 1)
-        const m = /^out_time_us=(\d+)/.exec(line)
-        if (m) est.report(now, Number(m[1]))
+        const eq = line.indexOf('=')
+        if (eq < 0) continue
+        const k = line.slice(0, eq)
+        const v = line.slice(eq + 1)
+        if (k === 'out_time_us') {
+          const us = Number(v)
+          if (isFinite(us)) {
+            est.report(now, us)
+            if (proc === child) procStats.outUs = us
+          }
+        } else if (k === 'frame' && proc === child) procStats.frame = Number(v) || 0
+        else if (k === 'total_size' && proc === child) procStats.size = Number(v) || procStats.size
       }
       if (!resolved && est.ready) {
         resolved = true
         clearTimeout(timer)
-        resolve({ ok: true, startWall: est.best, width: opts.area.w, height: opts.area.h })
+        procStats.startWall = est.best
+        resolve({ ok: true, startWall: est.best })
       }
     })
-    p.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-4000)))
-    p.on('close', (code) => {
+    child.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-4000)))
+    child.on('close', (code) => {
       clearTimeout(timer)
-      const wasCurrent = proc === p
+      const wasCurrent = proc === child
       if (wasCurrent) proc = null
-      ;(p as ChildProcess & { startWall?: number }).startWall = est.best
       if (!resolved) {
         resolved = true
         resolve({ ok: false, error: friendlyError(err) || `Screen capture stopped (${code})` })
         return
       }
       if (wasCurrent && !stopping) {
-        // FFmpeg quit by itself mid-recording (screen mode change, secure desktop, disk full...).
+        // FFmpeg quit by itself mid-recording (game closed, screen mode change, security prompt, disk full...).
         const segment = segIndex
         segIndex++
-        mainWin?.webContents.send('rec:videoStopped', { error: friendlyError(err), path: out, segment })
+        void stat(out)
+          .then((s) => (recordedBytes += s.size))
+          .catch(() => undefined)
+        const gameGone = !!(settings?.target === 'game' && game && !windowInfo(game.hwnd))
+        mainWin?.webContents.send('rec:videoStopped', {
+          error: gameGone ? 'The game was closed.' : friendlyError(err),
+          path: out,
+          segment,
+          final: gameGone
+        })
       }
     })
-    p.on('error', (e) => {
+    child.on('error', (e) => {
       if (resolved) return
       resolved = true
       clearTimeout(timer)
@@ -503,6 +286,7 @@ function friendlyError(err: string): string {
   if (/No space left|Disk full/i.test(err)) return 'Your disk is full.'
   if (/Output parameters changed/i.test(err)) return 'The screen resolution changed.'
   if (/access denied|AcquireNextFrame failed|ACCESS_LOST/i.test(err)) return 'Windows paused screen capture (for example, a security prompt appeared).'
+  if (/Capture item closed/i.test(err)) return 'The window being recorded was closed.'
   return err.trim().split('\n').slice(-2).join(' ').slice(0, 300)
 }
 
@@ -510,13 +294,16 @@ function stopVideo(): Promise<{ path: string } | null> {
   const p = proc
   if (!p) return Promise.resolve(null)
   stopping = true
-  const out = join(sessionDir, `seg-${String(segIndex).padStart(3, '0')}.mkv`)
+  const out = segPath(segIndex)
   segIndex++
   return new Promise((resolve) => {
     const kill = setTimeout(() => p.kill(), 8000)
     p.once('close', () => {
       clearTimeout(kill)
-      resolve({ path: out })
+      void stat(out)
+        .then((s) => (recordedBytes += s.size))
+        .catch(() => undefined)
+        .finally(() => resolve({ path: out }))
     })
     try {
       p.stdin?.write('q')
@@ -526,13 +313,135 @@ function stopVideo(): Promise<{ path: string } | null> {
   })
 }
 
-async function durationOf(path: string): Promise<number> {
+// ---------------------------------------------------------------- smoothness + disk watch
+
+let lowDiskWarned = false
+function startStats(): void {
+  stopStats()
+  lowDiskWarned = false
+  let lastLag = 0
+  statsTimer = setInterval(async () => {
+    const recorded = recordedBytes + (proc ? procStats.size : 0)
+    const free = await freeBytes(sessionDir || recordingsDir())
+    let lag = 0
+    if (proc && procStats.startWall) lag = Math.max(0, Date.now() - procStats.startWall - procStats.outUs / 1000)
+    // "busy" = the encoder is falling behind real time, and getting worse.
+    const busy = lag > 2000 && lag >= lastLag
+    lastLag = lag
+    // Keep room to assemble the final file (it needs about as much space again).
+    const disk = free < recorded + 1 * GB ? 'full' : free < recorded + 5 * GB ? 'low' : 'ok'
+    const stats = { busy, lagMs: Math.round(lag), recordedBytes: recorded, freeBytes: isFinite(free) ? free : null, disk }
+    mainWin?.webContents.send('rec:stats', stats)
+    sendBarStats(stats)
+    if (disk === 'full' && proc && !stopping) {
+      mainWin?.webContents.send('rec:notice', 'Your disk is almost full, so the recording was stopped and saved.')
+      hotkey('stop')
+    } else if (disk === 'low' && !lowDiskWarned) {
+      lowDiskWarned = true
+      mainWin?.webContents.send('rec:notice', 'Your disk is getting full. The recording will stop and save itself before it runs out.')
+    }
+  }, 1000)
+}
+
+function stopStats(): void {
+  if (statsTimer) clearInterval(statsTimer)
+  statsTimer = null
+}
+
+// ---------------------------------------------------------------- "Test my PC"
+
+let benchRunning = false
+let benchPageFps = 0
+
+async function benchmark(req: { displayId: number; fps: 30 | 60; quality: RecQuality }): Promise<Record<string, unknown>> {
+  if (benchRunning || proc) return { ok: false, error: 'Busy' }
+  benchRunning = true
+  benchPageFps = 0
+  let win: BrowserWindow | null = null
   try {
-    const { stdout } = await run(ffprobePath, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', path])
-    const d = parseFloat(stdout.toString())
-    return isFinite(d) ? d : 0
+    const p = await probe()
+    if (!p.ok) return { ok: false, error: p.error }
+    const s: RecSettings = { target: 'screen', displayId: req.displayId, area: null, fps: req.fps, quality: req.quality, drawMouse: true, hideEditor: false, gameIndicator: false }
+    const { opts, display } = captureOptions(s, p)
+    const dir = join(recordingsDir(), '_recording in progress')
+    await mkdir(dir, { recursive: true })
+    const out = join(dir, `speed-test-${Date.now()}.mkv`)
+    win = await openBenchWindow(display)
+    await new Promise((r) => setTimeout(r, 800))
+    const SECONDS = 6
+    const r = await new Promise<{ ok: boolean; prog: Record<string, string>; err: string }>((resolve) => {
+      const child = spawn(binaryFor(opts.backend), benchArgs(opts, SECONDS, out), { windowsHide: true })
+      try {
+        if (child.pid) setPriority(child.pid, osConstants.priority.PRIORITY_ABOVE_NORMAL)
+      } catch {
+        /* ignore */
+      }
+      if (child.pid && isWin) raiseGpuPriority(child.pid)
+      let prog: Record<string, string> = {}
+      let err = ''
+      const kill = setTimeout(() => child.kill(), (SECONDS + 15) * 1000)
+      child.stdout.on('data', (d: Buffer) => (prog = { ...prog, ...parseProgress(d.toString()) }))
+      child.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-3000)))
+      child.on('close', (code) => {
+        clearTimeout(kill)
+        resolve({ ok: code === 0, prog, err })
+      })
+      child.on('error', () => resolve({ ok: false, prog, err }))
+    })
+    const size = await stat(out)
+      .then((x) => x.size)
+      .catch(() => Number(r.prog.total_size) || 0)
+    void rm(out, { force: true }).catch(() => undefined)
+    if (!r.ok && !Number(r.prog.frame)) return { ok: false, error: friendlyError(r.err) || 'The test recording failed.' }
+    const frames = Number(r.prog.frame) || 0
+    const seconds = Math.max(1, Number(r.prog.out_time_us) / 1e6 || SECONDS)
+    const achieved = frames / seconds
+    const refresh = Math.round(display.displayFrequency || 60)
+    const pageFps = benchPageFps || refresh
+    const expected = Math.min(req.fps, refresh, pageFps * 1.03)
+    const ratio = expected > 0 ? achieved / expected : 1
+    const verdict = ratio >= 0.95 ? 'smooth' : ratio >= 0.85 ? 'mostly' : 'struggling'
+    const bytesPerMin = (size / seconds) * 60
+    const free = await freeBytes(recordingsDir())
+    // The final file needs about as much space again while it is put together.
+    const minutesLeft = isFinite(free) && bytesPerMin > 0 ? Math.max(0, (free - 2 * GB) / (bytesPerMin * 2)) : null
+    const result = {
+      ok: true,
+      verdict,
+      fps: Math.round(achieved * 10) / 10,
+      target: req.fps,
+      refresh,
+      pageFps: Math.round(pageFps),
+      width: opts.area.w,
+      height: opts.area.h,
+      encoderLabel: p.encoderLabel,
+      smoothCapture: p.smoothCapture,
+      mbPerMin: Math.round((bytesPerMin / 1024 ** 2) * 10) / 10,
+      freeGB: isFinite(free) ? Math.round(free / GB) : null,
+      minutesLeft: minutesLeft === null ? null : Math.round(minutesLeft),
+      at: Date.now(),
+      settingsKey: `${display.id}:${req.fps}:${req.quality}`
+    }
+    writeCache({ bench: result })
+    return result
+  } catch (e) {
+    return { ok: false, error: (e as Error).message }
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy()
+    benchRunning = false
+  }
+}
+
+// ---------------------------------------------------------------- finishing
+
+async function videoInfo(path: string): Promise<{ duration: number; w: number; h: number }> {
+  try {
+    const { stdout } = await run(ffprobePath, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height:format=duration', '-of', 'json', path])
+    const j = JSON.parse(stdout.toString())
+    const s = (j.streams || [])[0] || {}
+    return { duration: parseFloat(j.format?.duration) || 0, w: Number(s.width) || 0, h: Number(s.height) || 0 }
   } catch {
-    return 0
+    return { duration: 0, w: 0, h: 0 }
   }
 }
 
@@ -540,10 +449,6 @@ function stamp(): string {
   const d = new Date()
   const z = (n: number): string => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}`
-}
-
-export function recordingsDir(): string {
-  return join(app.getPath('videos'), 'Easy Video Editor Recordings')
 }
 
 interface FinishSegment {
@@ -556,15 +461,17 @@ interface FinishSegment {
 }
 
 async function finish(segs: FinishSegment[]): Promise<{ ok: boolean; error?: string; video?: string; mic?: string; desk?: string }> {
-  const usable: RecordedSegment[] = []
+  const usable: (RecordedSegment & { w: number; h: number })[] = []
   for (const s of segs) {
     if (!existsSync(s.video)) continue
-    let duration = await durationOf(s.video)
-    if (!duration) duration = s.wallDuration
+    const vi = await videoInfo(s.video)
+    const duration = vi.duration || s.wallDuration
     if (duration < 0.05) continue
     usable.push({
       video: s.video,
       duration,
+      w: vi.w,
+      h: vi.h,
       mic: s.mic && existsSync(s.mic) ? s.mic : undefined,
       micOffset: s.micOffset,
       desk: s.desk && existsSync(s.desk) ? s.desk : undefined,
@@ -578,9 +485,22 @@ async function finish(segs: FinishSegment[]): Promise<{ ok: boolean; error?: str
   const out = join(dir, `${name}.mp4`)
   const list = join(sessionDir, 'segments.txt')
   await writeFile(list, concatListText(usable.map((u) => u.video)))
-  const plan = buildFinishPlan(usable, list, out)
+
+  // Parts of different sizes (resolution changed mid-recording) can't simply be joined: re-encode once.
+  const first = usable[0]
+  const mixed = usable.some((u) => u.w && first.w && (u.w !== first.w || u.h !== first.h))
+  const p = currentProbe()
+  let bin = ffmpegPath
+  let reencode
+  if (mixed && p && settings) {
+    const enc = p.encoder === 'amf' ? 'amf-sw' : p.encoder === 'qsv' ? 'qsv-sw' : p.encoder
+    const parts = encodeParts(enc, settings.quality, settings.fps, false)
+    reencode = { w: even(first.w), h: even(first.h), fps: settings.fps, encArgs: parts.args }
+    bin = binaryFor(p.backend)
+  }
+  const plan = buildFinishPlan(usable, list, out, reencode)
   try {
-    await run(ffmpegPath, plan.args)
+    await run(bin, plan.args)
   } catch (e) {
     return { ok: false, error: `Couldn't save the recording: ${(e as Error).message.slice(-400)}` }
   }
@@ -591,10 +511,10 @@ async function finish(segs: FinishSegment[]): Promise<{ ok: boolean; error?: str
     const i = plan.audioTracks.indexOf(kind)
     if (i < 0) continue
     await mkdir(tracksDir, { recursive: true })
-    const p = join(tracksDir, `${name} - ${kind === 'mic' ? 'Microphone' : 'Desktop sound'}.m4a`)
+    const tp = join(tracksDir, `${name} - ${kind === 'mic' ? 'Microphone' : 'Desktop sound'}.m4a`)
     try {
-      await run(ffmpegPath, ['-hide_banner', '-y', '-loglevel', 'error', '-i', out, '-map', `0:a:${i}`, '-c', 'copy', '-movflags', '+faststart', p])
-      result[kind] = p
+      await run(ffmpegPath, ['-hide_banner', '-y', '-loglevel', 'error', '-i', out, '-map', `0:a:${i}`, '-c', 'copy', '-movflags', '+faststart', tp])
+      result[kind] = tp
     } catch {
       /* the MP4 still has every track */
     }
@@ -606,31 +526,60 @@ async function finish(segs: FinishSegment[]): Promise<{ ok: boolean; error?: str
 // ---------------------------------------------------------------- hotkeys
 
 /** Run the app window's hotkey handler as a user action (needed to open desktop sound capture). */
-function hotkey(what: 'toggle' | 'pause' | 'stop'): void {
+function hotkey(what: 'toggle' | 'pause' | 'stop' | 'draw'): void {
+  if (what === 'draw') {
+    void toggleDraw()
+    return
+  }
   if (!mainWin || mainWin.isDestroyed()) return
+  if (what === 'toggle') pendingForeground = { hwnd: foregroundWindow(), at: Date.now() }
   mainWin.webContents.executeJavaScript(`window.__recHotkey && window.__recHotkey(${JSON.stringify(what)})`, true).catch(() => {
     mainWin?.webContents.send('rec:hotkey', what)
   })
 }
 
+async function toggleDraw(): Promise<void> {
+  if (!settings || !recordDisplay) {
+    mainWin?.webContents.send('rec:notice', 'Drawing works while you are recording.')
+    return
+  }
+  const p = currentProbe()
+  if (settings.target === 'game' && p?.backend === 'wgc') {
+    mainWin?.webContents.send('rec:notice', "Drawing isn't available in game mode. Use screen or area recording to draw.")
+    return
+  }
+  await setDrawing(!drawIsActive(), recordDisplay)
+}
+
 function registerHotkeys(): void {
-  const send = (what: 'toggle' | 'pause') => (): void => hotkey(what)
+  hotkeys = { toggle: '', pause: '', draw: '' }
   // Windows reserves plain F12 on some PCs, so fall back to F9 if it can't be taken.
   for (const [toggle, pause] of [
     ['F12', 'Shift+F12'],
     ['F9', 'Shift+F9']
   ]) {
     try {
-      if (globalShortcut.register(toggle, send('toggle'))) {
-        const okPause = globalShortcut.register(pause, send('pause'))
-        hotkeys = { toggle, pause: okPause ? pause : '' }
-        return
+      if (globalShortcut.register(toggle, () => hotkey('toggle'))) {
+        const okPause = globalShortcut.register(pause, () => hotkey('pause'))
+        hotkeys.toggle = toggle
+        hotkeys.pause = okPause ? pause : ''
+        break
       }
     } catch {
       /* try the next pair */
     }
   }
-  hotkeys = { toggle: '', pause: '' }
+  for (const k of ['CommandOrControl+Shift+D', 'CommandOrControl+Alt+D']) {
+    try {
+      if (globalShortcut.register(k, () => hotkey('draw'))) {
+        hotkeys.draw = k.replace('CommandOrControl', 'Ctrl')
+        break
+      }
+    } catch {
+      /* next */
+    }
+  }
+  setProbeHotkeys(hotkeys)
 }
 
 // ---------------------------------------------------------------- wiring
@@ -642,6 +591,8 @@ export function setupRecorder(win: BrowserWindow): void {
     globalShortcut.unregisterAll()
     proc?.kill()
   })
+  setupOverlayIpc((what) => hotkey(what))
+  ipcMain.on('overlay:benchFps', (_e, fps: number) => (benchPageFps = fps))
 
   // Desktop sound comes from the system's "what you hear" loopback.
   session.defaultSession.setDisplayMediaRequestHandler(
@@ -654,7 +605,12 @@ export function setupRecorder(win: BrowserWindow): void {
     { useSystemPicker: false }
   )
 
-  ipcMain.handle('rec:probe', (_e, force?: boolean) => probe(!!force))
+  ipcMain.handle('rec:probe', (_e, force?: boolean) => {
+    if (force) forgetProbe()
+    return probe(!!force)
+  })
+  ipcMain.handle('rec:lastBench', () => readCache()?.bench || null)
+  ipcMain.handle('rec:benchmark', (_e, req) => benchmark(req))
   ipcMain.handle('rec:selectArea', async () => {
     const wasVisible = mainWin?.isVisible() && !mainWin.isMinimized()
     mainWin?.minimize()
@@ -665,25 +621,47 @@ export function setupRecorder(win: BrowserWindow): void {
     }
     return r
   })
-  ipcMain.on('overlay:selected', (e, rect: { x: number; y: number; w: number; h: number } | null) => {
-    const w = BrowserWindow.fromWebContents(e.sender) as (BrowserWindow & { displayId?: number }) | null
-    closeSelectors(rect && w?.displayId !== undefined ? { displayId: w.displayId, rect } : null)
-  })
 
   ipcMain.handle('rec:begin', async (_e, s: RecSettings) => {
     const p = await probe()
     if (!p.ok) return { ok: false, error: p.error }
+    game = null
+    if (s.target === 'game') {
+      if (!p.gameMode) return { ok: false, error: "Game mode isn't available on this PC. Use screen recording instead." }
+      game = resolveGame()
+      if (!game) return { ok: false, code: 'needGame', error: `Switch to your game, then press ${hotkeys.toggle || 'the record hotkey'} to start recording it.` }
+    }
+    const free = await freeBytes(recordingsDir())
+    if (free < 2 * GB) return { ok: false, error: 'There is less than 2 GB of free disk space. Free up some space and try again.' }
     settings = s
     segIndex = 0
-    sessionDir = join(cacheDir(), 'recording', String(Date.now()))
+    recordedBytes = 0
+    sessionDir = join(recordingsDir(), '_recording in progress', String(Date.now()))
     await mkdir(sessionDir, { recursive: true })
+    const { display, rectDip, opts } = captureOptions(s, p)
+    recordDisplay = display
     if (s.hideEditor) mainWin?.minimize()
-    await showOverlays(s)
+    await showRecordingOverlays({
+      display,
+      rect: rectDip,
+      game: s.target === 'game',
+      gameIndicator: s.gameIndicator,
+      keepAlive: opts.backend === 'wgc' && !opts.area.hwnd,
+      hotkeys,
+      drawAvailable: !(s.target === 'game' && p.backend === 'wgc')
+    })
     sendBar({ state: 'starting' })
-    return { ok: true }
+    startStats()
+    return { ok: true, game: game ? { title: game.title, exe: game.exe, w: game.client.w, h: game.client.h } : null }
   })
   ipcMain.handle('rec:startVideo', async () => {
-    const r = await startVideo()
+    let r = await startVideo()
+    if (!r.ok && segIndex === 0 && currentProbe()?.cached) {
+      // The saved setup stopped working (new driver, new hardware...): check again and retry once.
+      forgetProbe()
+      await probe(true)
+      r = await startVideo()
+    }
     return { ...r, segment: segIndex }
   })
   ipcMain.handle('rec:stopVideo', () => stopVideo())
@@ -696,18 +674,25 @@ export function setupRecorder(win: BrowserWindow): void {
   })
   ipcMain.handle('rec:barState', (_e, state: unknown) => sendBar(state))
   ipcMain.handle('rec:end', () => {
-    closeOverlays()
+    stopStats()
+    closeRecordingOverlays()
+    closeDraw()
+    recordDisplay = null
     if (mainWin) {
       if (mainWin.isMinimized()) mainWin.restore()
       mainWin.show()
       mainWin.focus()
     }
   })
-  ipcMain.handle('rec:finish', (_e, segs: FinishSegment[]) => finish(segs))
+  ipcMain.handle('rec:finish', async (_e, segs: FinishSegment[]) => {
+    const r = await finish(segs)
+    settings = null
+    game = null
+    return r
+  })
   ipcMain.handle('rec:openFolder', async () => {
     const d = recordingsDir()
     await mkdir(d, { recursive: true })
     await shell.openPath(d)
   })
-  ipcMain.on('overlay:action', (_e, what: 'pause' | 'stop') => hotkey(what === 'stop' ? 'stop' : 'pause'))
 }

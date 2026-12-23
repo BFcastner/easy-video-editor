@@ -18,6 +18,19 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Get the newer FFmpeg used for recording (Windows Graphics Capture)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip'
+          Invoke-WebRequest $url -OutFile ffrec.zip
+          Expand-Archive ffrec.zip -DestinationPath ffrec
+          $dir = Get-ChildItem ffrec -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force vendor/ffmpeg-rec | Out-Null
+          Copy-Item "$($dir.FullName)/bin/ffmpeg.exe" vendor/ffmpeg-rec/
+          Copy-Item "$($dir.FullName)/LICENSE.txt" vendor/ffmpeg-rec/
+          ./vendor/ffmpeg-rec/ffmpeg.exe -hide_banner -version | Select-Object -First 1
+          ./vendor/ffmpeg-rec/ffmpeg.exe -hide_banner -h filter=gfxcapture | Select-Object -First 3
+          if (-not (Test-Path vendor/ffmpeg-rec/ffmpeg.exe)) { throw 'FFmpeg for recording is missing' }
       - run: npm run typecheck
       - run: npm test
       - name: Screen capture check (information only)
@@ -47,7 +60,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/claude/')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: test-build-${{ github.ref_name == 'claude/project-thread-y33unh' && 'recorder' || github.run_id }}
+          tag_name: test-build-${{ github.ref_name == 'claude/project-thread-y33unh' && 'recorder-v0.3' || github.run_id }}
           target_commitish: ${{ github.sha }}
           name: Test build (${{ github.ref_name }})
           body: |

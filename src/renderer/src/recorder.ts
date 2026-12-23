@@ -24,9 +24,41 @@ export interface RecProbe {
   encoderLabel: string
   gpu: boolean
   displays: RecDisplay[]
-  hotkeys: { toggle: string; pause: string }
+  smoothCapture: boolean
+  gameMode: boolean
+  driverTip?: string
+  hotkeys: { toggle: string; pause: string; draw: string }
   overlayHidden: boolean
   platform: string
+  cached: boolean
+  checkedAt: number
+}
+
+export interface RecStats {
+  busy: boolean
+  lagMs: number
+  recordedBytes: number
+  freeBytes: number | null
+  disk: 'ok' | 'low' | 'full'
+}
+
+export interface BenchResult {
+  ok: boolean
+  error?: string
+  verdict?: 'smooth' | 'mostly' | 'struggling'
+  fps?: number
+  target?: number
+  refresh?: number
+  pageFps?: number
+  width?: number
+  height?: number
+  encoderLabel?: string
+  smoothCapture?: boolean
+  mbPerMin?: number
+  freeGB?: number | null
+  minutesLeft?: number | null
+  at?: number
+  settingsKey?: string
 }
 
 export interface Area {
@@ -37,7 +69,7 @@ export interface Area {
 }
 
 export interface RecSettings {
-  target: 'screen' | 'area'
+  target: 'screen' | 'area' | 'game'
   displayId: number | null
   area: Area | null
   areaDisplayId: number | null
@@ -45,6 +77,7 @@ export interface RecSettings {
   quality: RecQuality
   drawMouse: boolean
   hideEditor: boolean
+  gameIndicator: boolean
   micOn: boolean
   micDevice: string
   micGain: number
@@ -64,6 +97,7 @@ const DEFAULTS: RecSettings = {
   quality: 'high',
   drawMouse: true,
   hideEditor: true,
+  gameIndicator: true,
   micOn: true,
   micDevice: '',
   micGain: 1,
@@ -94,6 +128,11 @@ interface RecState {
   deskError: string | null
   error: string | null
   last: { video: string; mic?: string; desk?: string } | null
+  hint: string | null // friendly instruction (not an error), e.g. "switch to your game"
+  stats: RecStats | null
+  bench: BenchResult | null
+  benchRunning: boolean
+  game: { title: string; exe: string; w: number; h: number } | null
   set: (patch: Partial<RecSettings>) => void
 }
 
@@ -111,6 +150,11 @@ export const useRec = create<RecState>((set, get) => ({
   deskError: null,
   error: null,
   last: null,
+  hint: null,
+  stats: null,
+  bench: null,
+  benchRunning: false,
+  game: null,
   set: (patch) => {
     const settings = { ...get().settings, ...patch }
     localStorage.setItem('eve.rec.settings', JSON.stringify(settings))
@@ -280,9 +324,6 @@ export function recorderVisible(on: boolean): void {
 
 export async function probe(force = false): Promise<void> {
   if (useRec.getState().probing) return
-  if (useRec.getState().probe && !force) {
-    // cheap refresh of the screen list
-  }
   useRec.setState({ probing: true })
   try {
     const p = (await window.api.rec.probe(force)) as RecProbe
@@ -294,6 +335,7 @@ export async function probe(force = false): Promise<void> {
       patch.areaDisplayId = null
       patch.target = 'screen'
     }
+    if (st.settings.target === 'game' && p.ok && !p.gameMode) patch.target = 'screen'
     useRec.setState({ probe: p })
     if (Object.keys(patch).length) st.set(patch)
   } finally {
@@ -407,16 +449,22 @@ async function endSegment(videoPath?: string): Promise<void> {
 function settingsForMain(): Record<string, unknown> | null {
   const { settings: s, probe: p } = useRec.getState()
   if (!p) return null
+  if (s.target === 'game') {
+    const displayId = s.displayId ?? p.displays.find((d) => d.primary)?.id ?? p.displays[0]?.id
+    return { target: 'game', displayId, area: null, fps: s.fps, quality: s.quality, drawMouse: s.drawMouse, hideEditor: s.hideEditor, gameIndicator: s.gameIndicator }
+  }
   const useArea = s.target === 'area' && s.area && p.displays.some((d) => d.id === s.areaDisplayId)
   const displayId = useArea ? s.areaDisplayId : (s.displayId ?? p.displays.find((d) => d.primary)?.id)
   if (displayId === null || displayId === undefined) return null
   return {
+    target: useArea ? 'area' : 'screen',
     displayId,
     area: useArea ? s.area : null,
     fps: s.fps,
     quality: s.quality,
     drawMouse: s.drawMouse,
-    hideEditor: s.hideEditor
+    hideEditor: s.hideEditor,
+    gameIndicator: s.gameIndicator
   }
 }
 
@@ -424,7 +472,7 @@ export async function startRecording(): Promise<void> {
   if (busy || useRec.getState().phase !== 'idle') return
   busy = true
   try {
-    useRec.setState({ error: null, phase: 'starting', elapsed: 0, since: 0 })
+    useRec.setState({ error: null, hint: null, phase: 'starting', elapsed: 0, since: 0, stats: null, game: null })
     if (!useRec.getState().probe) await probe()
     const p = useRec.getState().probe
     if (!p?.ok) throw new Error(p?.error || "Couldn't start screen capture")
@@ -434,8 +482,16 @@ export async function startRecording(): Promise<void> {
     if (!s) throw new Error('Pick a screen or an area to record first')
     segments = []
     restarts = 0
-    const b = (await window.api.rec.begin(s)) as { ok: boolean; error?: string }
+    const b = (await window.api.rec.begin(s)) as { ok: boolean; error?: string; code?: string; game?: RecState['game'] }
+    if (!b.ok && b.code === 'needGame') {
+      // Not a failure: the game has to be in front when recording starts.
+      useRec.setState({ phase: 'idle', hint: b.error || 'Switch to your game, then press the record hotkey.' })
+      meters(wantSources)
+      void syncSources()
+      return
+    }
     if (!b.ok) throw new Error(b.error || "Couldn't start recording")
+    useRec.setState({ game: b.game || null })
     try {
       await startSegment()
     } catch (e) {
@@ -504,7 +560,7 @@ export async function stopRecording(): Promise<void> {
     useStore.getState().setBusy(null)
     useRec.setState({ error: (e as Error).message })
   } finally {
-    useRec.setState({ phase: 'idle', elapsed: 0, since: 0 })
+    useRec.setState({ phase: 'idle', elapsed: 0, since: 0, stats: null, game: null })
     busy = false
     meters(wantSources)
     void syncSources()
@@ -513,6 +569,7 @@ export async function stopRecording(): Promise<void> {
 
 /** F12 / Shift+F12 (or the buttons on the floating REC panel). */
 export function handleHotkey(what: 'toggle' | 'pause' | 'stop'): void {
+  if (what !== 'toggle' && useRec.getState().phase === 'idle') return
   const phase = useRec.getState().phase
   if (what === 'pause') void togglePause()
   else if (what === 'stop') void stopRecording()
@@ -521,13 +578,20 @@ export function handleHotkey(what: 'toggle' | 'pause' | 'stop'): void {
 }
 
 /** Capture stopped by itself (screen mode change, security prompt...): save what we have and carry on. */
-async function onVideoStopped(d: { error: string; path: string; segment: number }): Promise<void> {
+async function onVideoStopped(d: { error: string; path: string; segment: number; final?: boolean }): Promise<void> {
   if (!cur || cur.seg !== d.segment) return
   while (busy) await new Promise((r) => setTimeout(r, 50))
   if (!cur || cur.seg !== d.segment) return
   busy = true
   try {
     await endSegment(d.path)
+    if (d.final) {
+      // e.g. the game was closed: keep what was recorded and save it.
+      busy = false
+      useStore.getState().setToast(`${d.error} Your recording was saved.`)
+      await stopRecording()
+      return
+    }
     restarts++
     if (restarts > 30) throw new Error(`Recording stopped: ${d.error}`)
     await new Promise((r) => setTimeout(r, 700))
@@ -541,8 +605,33 @@ async function onVideoStopped(d: { error: string; path: string; segment: number 
   }
 }
 
+/** "Test my PC": a short test recording of a busy moving picture, to check smoothness and file size. */
+export async function runBenchmark(): Promise<void> {
+  const st = useRec.getState()
+  if (st.benchRunning || st.phase !== 'idle') return
+  const p = st.probe
+  const displayId = st.settings.displayId ?? p?.displays.find((d) => d.primary)?.id ?? p?.displays[0]?.id
+  if (displayId === undefined || displayId === null) return
+  useRec.setState({ benchRunning: true, error: null })
+  try {
+    const r = (await window.api.rec.benchmark({ displayId, fps: st.settings.fps, quality: st.settings.quality })) as BenchResult
+    useRec.setState({ bench: r })
+    void probe()
+  } catch (e) {
+    useRec.setState({ bench: { ok: false, error: (e as Error).message } })
+  } finally {
+    useRec.setState({ benchRunning: false })
+  }
+}
+
 export function initRecorder(): void {
   window.api.rec.onHotkey(handleHotkey)
   window.api.rec.onVideoStopped((d) => void onVideoStopped(d))
+  window.api.rec.onStats((s) => useRec.setState({ stats: s as RecStats }))
+  window.api.rec.onNotice((m) => useStore.getState().setToast(m))
+  void window.api.rec
+    .lastBench()
+    .then((b) => b && useRec.setState({ bench: b as BenchResult }))
+    .catch(() => undefined)
   ;(window as unknown as Record<string, unknown>).__recHotkey = handleHotkey
 }

@@ -239,3 +239,22 @@ button.danger { color: #ff8a8a; border-color: #6b3434; }
 .kbd { border: 1px solid #555; border-radius: 4px; padding: 0 5px; font-size: 11px; }
 .tabs button.rec-tab .rdot { width: 8px; height: 8px; background: #e5534b; margin-right: 6px; vertical-align: 1px; }
 @keyframes recpulse { 50% { opacity: 0.35; } }
+
+/* Recorder v0.3: game mode, Test my PC, live status */
+.rec-enc button.link { padding: 0; font-size: inherit; }
+.rec-note { background: #1f2a24; border: 1px solid #3c5a46; color: #d8f0de; padding: 10px 14px; border-radius: 8px; font-weight: 600; }
+.rec-game { margin-top: 10px; background: #1d1f24; border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; max-width: 900px; line-height: 1.5; }
+.rec-test .row { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; max-width: 900px; }
+.rec-test .row button { white-space: nowrap; }
+.rec-bench { margin-top: 10px; border-radius: 8px; padding: 10px 14px; border: 1px solid var(--line); max-width: 900px; line-height: 1.5; }
+.rec-bench .v { font-weight: 700; margin-bottom: 2px; }
+.rec-bench.good { background: #1c2a20; border-color: #36583f; }
+.rec-bench.good .v { color: #8fe0a2; }
+.rec-bench.ok { background: #2a2a1c; border-color: #5a5630; }
+.rec-bench.ok .v { color: #f0dc8a; }
+.rec-bench.bad { background: #2e1f1c; border-color: #6a3a30; }
+.rec-bench.bad .v { color: #ffb0a0; }
+.rec-health { font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--line); }
+.rec-health.good { color: #8fe0a2; border-color: #36583f; }
+.rec-health.warn { color: #f0dc8a; border-color: #5a5630; }
+.rec-health.bad { color: #ffb0a0; border-color: #6a3a30; }
