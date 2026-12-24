@@ -16,6 +16,10 @@ fileAssociations:
     role: Editor
 win:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/darwin/**'
     - '!node_modules/ffprobe-static/bin/linux/**'
     - '!node_modules/ffprobe-static/bin/win32/ia32/**'
@@ -40,6 +44,10 @@ nsis:
   shortcutName: Easy Video Editor
 mac:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/win32/**'
     - '!node_modules/ffprobe-static/bin/linux/**'
     - '!node_modules/koffi/**'
@@ -50,6 +58,10 @@ mac:
   artifactName: Easy-Video-Editor-${version}-${arch}.dmg
 linux:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/win32/**'
     - '!node_modules/ffprobe-static/bin/darwin/**'
     - '!node_modules/koffi/build/koffi/{darwin,freebsd,musl,openbsd,win32}_*/**'
