@@ -22,9 +22,10 @@ jobs:
         shell: pwsh
         run: |
           $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip'
-          Invoke-WebRequest $url -OutFile ffrec.zip
-          Expand-Archive ffrec.zip -DestinationPath ffrec
-          $dir = Get-ChildItem ffrec -Directory | Select-Object -First 1
+          $tmp = Join-Path $env:RUNNER_TEMP 'ffrec'
+          Invoke-WebRequest $url -OutFile "$tmp.zip"
+          Expand-Archive "$tmp.zip" -DestinationPath $tmp
+          $dir = Get-ChildItem $tmp -Directory | Select-Object -First 1
           New-Item -ItemType Directory -Force vendor/ffmpeg-rec | Out-Null
           Copy-Item "$($dir.FullName)/bin/ffmpeg.exe" vendor/ffmpeg-rec/
           Copy-Item "$($dir.FullName)/LICENSE.txt" vendor/ffmpeg-rec/
@@ -39,6 +40,11 @@ jobs:
       - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+      - name: Installer contents (largest files)
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/win-unpacked -Recurse -File | Sort-Object Length -Descending | Select-Object -First 15 | ForEach-Object { '{0,10:N1} MB  {1}' -f ($_.Length / 1MB), $_.FullName.Substring((Resolve-Path dist/win-unpacked).Path.Length) }
+          Get-ChildItem dist/*.exe | ForEach-Object { '{0} {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer

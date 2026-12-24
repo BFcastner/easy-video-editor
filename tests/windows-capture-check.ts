@@ -25,6 +25,11 @@ const rec = 'vendor/ffmpeg-rec/ffmpeg.exe'
 if (existsSync(rec)) {
   const v = spawnSync(rec, ['-hide_banner', '-version'], { encoding: 'utf8' })
   console.log('recording ffmpeg:', v.stdout.split('\n')[0])
+  // Raw capture variants, with the full error, to see what this machine supports.
+  for (const src of ['gfxcapture=monitor_idx=0', 'gfxcapture=monitor_idx=0:width=640:height=360', 'gfxcapture=monitor_idx=0,hwdownload,format=bgra']) {
+    const r = spawnSync(rec, ['-hide_banner', '-v', 'verbose', '-filter_complex', `${src}[v]`, '-map', '[v]', '-frames:v', '3', '-fps_mode', 'passthrough', '-f', 'null', '-'], { encoding: 'utf8', timeout: 20000 })
+    console.log(`--- ${src}: exit ${r.status}\n${r.stderr.trim().split('\n').filter((l) => !/^\s*(lib|built|configuration|Copyright)/.test(l)).slice(-14).join('\n')}`)
+  }
   for (const encoder of ENCODER_ORDER) {
     const o: CaptureOptions = { backend: 'wgc', area: { outputIdx: 0, x: 0, y: 0, w: 640, h: 360, monitorIdx: 0 }, fps: 30, quality: 'medium', encoder, drawMouse: true }
     const r = spawnSync(rec, probeArgs(o), { encoding: 'utf8', timeout: 20000 })
