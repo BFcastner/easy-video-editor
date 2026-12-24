@@ -2,7 +2,7 @@ name: Build installers
 
 on:
   push:
-    branches: [main, first-version]
+    branches: [main, first-version, 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -18,17 +18,40 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Get the newer FFmpeg used for recording (Windows Graphics Capture)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip'
+          $tmp = Join-Path $env:RUNNER_TEMP 'ffrec'
+          Invoke-WebRequest $url -OutFile "$tmp.zip"
+          Expand-Archive "$tmp.zip" -DestinationPath $tmp
+          $dir = Get-ChildItem $tmp -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force vendor/ffmpeg-rec | Out-Null
+          Copy-Item "$($dir.FullName)/bin/ffmpeg.exe" vendor/ffmpeg-rec/
+          Copy-Item "$($dir.FullName)/LICENSE.txt" vendor/ffmpeg-rec/
+          ./vendor/ffmpeg-rec/ffmpeg.exe -hide_banner -version | Select-Object -First 1
+          ./vendor/ffmpeg-rec/ffmpeg.exe -hide_banner -h filter=gfxcapture | Select-Object -First 3
+          if (-not (Test-Path vendor/ffmpeg-rec/ffmpeg.exe)) { throw 'FFmpeg for recording is missing' }
       - run: npm run typecheck
       - run: npm test
+      - name: Screen capture check (information only)
+        run: node --experimental-strip-types tests/windows-capture-check.ts
+        continue-on-error: true
       - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+      - name: Installer contents (largest files)
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/win-unpacked -Recurse -File | Sort-Object Length -Descending | Select-Object -First 15 | ForEach-Object { '{0,10:N1} MB  {1}' -f ($_.Length / 1MB), $_.FullName.Substring((Resolve-Path dist/win-unpacked).Path.Length) }
+          Get-ChildItem dist/*.exe | ForEach-Object { '{0} {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
           path: dist/*.exe
           if-no-files-found: error
       - name: Publish to the Releases page
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/first-version'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-windows
@@ -39,6 +62,18 @@ jobs:
             Built from commit ${{ github.sha }}.
           files: dist/*.exe
           make_latest: true
+      - name: Publish a test build (work-in-progress branches)
+        if: startsWith(github.ref, 'refs/heads/claude/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build-${{ github.ref_name == 'claude/project-thread-y33unh' && 'recorder-v0.3' || github.run_id }}
+          target_commitish: ${{ github.sha }}
+          name: Test build (${{ github.ref_name }})
+          body: |
+            Test build from a work-in-progress branch, not the main release. Built from commit ${{ github.sha }}.
+          files: dist/*.exe
+          prerelease: true
+          make_latest: false
 
   mac:
     runs-on: macos-latest

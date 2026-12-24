@@ -18,7 +18,7 @@ import {
 } from '@shared/types'
 import { textPreset } from './engine/text'
 
-export type Workspace = 'video' | 'audio' | 'effects'
+export type Workspace = 'video' | 'audio' | 'effects' | 'record'
 
 export const uid = (): string => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 const clone = <T,>(v: T): T => structuredClone(v)
@@ -247,6 +247,7 @@ interface State {
   ensurePeaks: (path: string) => void
   addMedia: (mediaId: string, opts: { trackId?: string; time?: number; mode: 'drop' | 'playhead' | 'append' }) => void
   removeMedia: (mediaId: string) => void
+  addRecording: (videoId: string, micId?: string, deskId?: string) => void
 
   select: (id: string, mode: 'replace' | 'toggle' | 'range' | 'single') => void
   setSelection: (ids: string[]) => void
@@ -443,6 +444,38 @@ export const useStore = create<State>((set, get) => ({
       const clips = newClipsForMedia(p, m, track.id, track.role === 'main' ? start : Math.max(0, start))
       p.clips.push(...clips)
       for (const c of clips) placeFree(p, c)
+      newIds = clips.map((c) => c.id)
+    })
+    set({ selection: newIds, anchorId: newIds[0] ?? null })
+  },
+
+  addRecording: (videoId, micId, deskId) => {
+    const p0 = get().project
+    const v = p0.media.find((m) => m.id === videoId)
+    if (!v) return
+    let newIds: string[] = []
+    get().commit((p) => {
+      const main = mainTrack(p)
+      const start = projectDurationOf(p, main.id)
+      const linkId = micId || deskId ? uid() : undefined
+      const vc: Clip = {
+        id: uid(), trackId: main.id, type: 'video', name: v.name, mediaId: v.id, start, in: 0, out: v.duration, linkId,
+        visual: defaultVisual(), effects: defaultEffects(), transIn: noTransition(), transOut: noTransition()
+      }
+      const clips: Clip[] = [vc]
+      // Microphone goes on the Voice track, desktop/game sound on the Clip sound track, both linked to the video.
+      for (const [id, role, name] of [
+        [deskId, 'clip', 'Desktop sound'],
+        [micId, 'voice', 'Microphone']
+      ] as [string | undefined, TrackRole, string][]) {
+        const m = id ? p.media.find((x) => x.id === id) : undefined
+        if (!m) continue
+        clips.push({
+          id: uid(), trackId: p.tracks.find((t) => t.role === role)!.id, type: 'audio', name, mediaId: m.id, start,
+          in: 0, out: Math.min(m.duration || v.duration, v.duration), linkId, transIn: noTransition(), transOut: noTransition(), audio: defaultAudio()
+        })
+      }
+      p.clips.push(...clips)
       newIds = clips.map((c) => c.id)
     })
     set({ selection: newIds, anchorId: newIds[0] ?? null })

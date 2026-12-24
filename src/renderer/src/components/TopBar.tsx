@@ -7,7 +7,8 @@ import type { Workspace } from '../store'
 const TABS: { id: Workspace; label: string }[] = [
   { id: 'video', label: 'Video' },
   { id: 'audio', label: 'Audio' },
-  { id: 'effects', label: 'Effects' }
+  { id: 'effects', label: 'Effects' },
+  { id: 'record', label: 'Record' }
 ]
 
 export function TopBar(): React.JSX.Element {
@@ -79,7 +80,12 @@ export function TopBar(): React.JSX.Element {
       </button>
       <div className="tabs">
         {TABS.map((t, i) => (
-          <button key={t.id} className={workspace === t.id ? 'active' : ''} onClick={() => setWorkspace(t.id)}>
+          <button
+            key={t.id}
+            className={`${workspace === t.id ? 'active' : ''} ${t.id === 'record' ? 'rec-tab' : ''}`}
+            onClick={() => setWorkspace(t.id)}
+          >
+            {t.id === 'record' && <span className="rdot" />}
             {t.label}
             <span className="k">{i + 1}</span>
           </button>

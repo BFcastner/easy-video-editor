@@ -9,15 +9,29 @@ files:
 asarUnpack:
   - node_modules/ffmpeg-static/**
   - node_modules/ffprobe-static/**
+  - node_modules/koffi/**
 fileAssociations:
   - ext: evproj
     name: Easy Video Editor Project
     role: Editor
 win:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/darwin/**'
     - '!node_modules/ffprobe-static/bin/linux/**'
     - '!node_modules/ffprobe-static/bin/win32/ia32/**'
+    - '!node_modules/koffi/build/koffi/{darwin,freebsd,linux,musl,openbsd}_*/**'
+    - '!node_modules/koffi/build/koffi/win32_{arm64,ia32}/**'
+    - '!node_modules/koffi/src/**'
+    - '!node_modules/koffi/vendor/**'
+  extraResources:
+    # Newer FFmpeg with Windows Graphics Capture, used for recording (downloaded by the build).
+    - from: vendor/ffmpeg-rec
+      to: ffmpeg-rec
+      filter: ['ffmpeg.exe', 'LICENSE.txt']
   target:
     - target: nsis
       arch: [x64]
@@ -30,8 +44,13 @@ nsis:
   shortcutName: Easy Video Editor
 mac:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/win32/**'
     - '!node_modules/ffprobe-static/bin/linux/**'
+    - '!node_modules/koffi/**'
   target:
     - target: dmg
       arch: [arm64]
@@ -39,6 +58,11 @@ mac:
   artifactName: Easy-Video-Editor-${version}-${arch}.dmg
 linux:
   files:
+    - out/**/*
+    - package.json
+    - '!vendor/**'
+    - '!src/**'
     - '!node_modules/ffprobe-static/bin/win32/**'
     - '!node_modules/ffprobe-static/bin/darwin/**'
+    - '!node_modules/koffi/build/koffi/{darwin,freebsd,musl,openbsd,win32}_*/**'
   target: [dir]
